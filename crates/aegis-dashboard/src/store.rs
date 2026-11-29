@@ -42,6 +42,11 @@ const COMMAND_CAP: usize = 3000;
 /// moment it was needed. These maps only ever feed `top_n` (TOP_N = 10), so
 /// exact long-tail counts have no value; keeping the heavy hitters is enough.
 const COUNTER_CAP: usize = 10_000;
+/// Cap on credentials held for sessions whose `SESSION_START` hasn't been
+/// seen yet — see `Store::pending_creds`. A client that authenticates and
+/// then disconnects before opening a channel never gets a `SESSION_START`,
+/// so without a cap those entries would accumulate forever.
+const PENDING_CREDS_CAP: usize = 1024;
 
 #[derive(Default)]
 pub struct Store {
@@ -59,7 +64,7 @@ pub struct Store {
     username_counts: HashMap<String, u64>,
     password_counts: HashMap<String, u64>,
     command_counts: HashMap<String, u64>,
-    hourly_activity: BTreeMap<i64, u64>,
+    hourly_activity: BTreeMap<i64, HourCounts>,
     recent: VecDeque<TelemetryEvent>,
 
     /// Per-session archive, independent of `recent`'s cap — see
@@ -86,13 +91,22 @@ pub struct Store {
     /// flag a command as novel the first time it's ever run. See
     /// `COMMAND_CAP`.
     known_full_commands: HashSet<String>,
+
+    /// Credentials whose session isn't archived yet, keyed by session id.
+    /// The gateway logs `CREDENTIAL_HARVEST` *before* `SESSION_START` (SSH
+    /// auth completes before the session channel opens), so without holding
+    /// them here every real session was archived with no credentials and
+    /// lost the credential component of its threat score. Oldest-first
+    /// order in `pending_creds_order` drives eviction at `PENDING_CREDS_CAP`.
+    pending_creds: HashMap<String, (String, Option<String>)>,
+    pending_creds_order: VecDeque<String>,
 }
 
 impl Store {
     /// Fold one telemetry event into the running aggregates and push it onto
     /// the recent-events ring buffer.
     pub fn ingest(&mut self, event: TelemetryEvent) {
-        self.bump_hour(event_timestamp(&event));
+        self.bump_hour(&event);
 
         let ip = event_ip(&event);
         if self.unique_ips.contains(&ip) || self.unique_ips.len() < COUNTER_CAP {
@@ -137,6 +151,8 @@ impl Store {
                 if let Some(rec) = self.sessions.get_mut(&e.session_id.0) {
                     rec.username = Some(e.username.clone());
                     rec.password = e.password.clone();
+                } else {
+                    self.hold_pending_creds(&e.session_id.0, e.username.clone(), e.password.clone());
                 }
             }
             TelemetryEvent::PayloadCaptured(e) => {
@@ -165,11 +181,47 @@ impl Store {
         }
     }
 
-    fn bump_hour(&mut self, ts: DateTime<Utc>) {
-        let hour = ts.timestamp().div_euclid(3600);
-        *self.hourly_activity.entry(hour).or_insert(0) += 1;
+    fn bump_hour(&mut self, event: &TelemetryEvent) {
+        let hour = event_timestamp(event).timestamp().div_euclid(3600);
+        let counts = self.hourly_activity.entry(hour).or_default();
+        counts.total += 1;
+        match event {
+            TelemetryEvent::SessionStart(_) => counts.sessions += 1,
+            TelemetryEvent::CredentialHarvest(_) => counts.credentials += 1,
+            TelemetryEvent::CommandRun(_) => counts.commands += 1,
+            TelemetryEvent::PayloadCaptured(_) => counts.payloads += 1,
+            TelemetryEvent::SessionEnd(_)
+            | TelemetryEvent::SyscallExecve(_)
+            | TelemetryEvent::SyscallConnect(_)
+            | TelemetryEvent::SyscallMemfdCreate(_) => {}
+        }
         let cutoff = Utc::now().timestamp().div_euclid(3600) - HOURLY_WINDOW_HOURS;
         self.hourly_activity.retain(|&h, _| h >= cutoff);
+    }
+
+    /// The `hours` clock hours ending with the one containing `now`, oldest
+    /// first, one bucket per hour whether or not anything happened in it.
+    ///
+    /// Dense on purpose: the previous sparse version returned the last 24
+    /// *non-empty* hours, so on a quiet sensor "last 24h" could silently
+    /// reach back two days, and a sparkline drawn from it would compress
+    /// idle stretches to nothing. A fixed-length series also lets the client
+    /// compare a window against the one before it by plain slicing.
+    fn hourly_buckets(&self, now: DateTime<Utc>, hours: i64) -> Vec<HourBucket> {
+        let now_hour = now.timestamp().div_euclid(3600);
+        (now_hour - hours + 1..=now_hour)
+            .map(|h| {
+                let c = self.hourly_activity.get(&h).copied().unwrap_or_default();
+                HourBucket {
+                    hour: DateTime::from_timestamp(h * 3600, 0).unwrap_or_default().to_rfc3339(),
+                    count: c.total,
+                    sessions: c.sessions,
+                    credentials: c.credentials,
+                    commands: c.commands,
+                    payloads: c.payloads,
+                }
+            })
+            .collect()
     }
 
     fn bump_geo_point(&mut self, geo: Option<&GeoIpInfo>) {
@@ -186,7 +238,27 @@ impl Store {
         point.count += 1;
     }
 
+    fn hold_pending_creds(&mut self, id: &str, username: String, password: Option<String>) {
+        if self.pending_creds.insert(id.to_string(), (username, password)).is_none() {
+            self.pending_creds_order.push_back(id.to_string());
+        }
+        while self.pending_creds_order.len() > PENDING_CREDS_CAP {
+            if let Some(oldest) = self.pending_creds_order.pop_front() {
+                self.pending_creds.remove(&oldest);
+            }
+        }
+    }
+
     fn archive_session_start(&mut self, id: &str, ip: IpAddr, port: u16, geo: Option<GeoIpInfo>, start_time: DateTime<Utc>) {
+        // Linear in the pending queue, which is capped and in practice holds
+        // only the handful of sessions mid-handshake right now.
+        let (username, password) = match self.pending_creds.remove(id) {
+            Some((u, p)) => {
+                self.pending_creds_order.retain(|pending| pending != id);
+                (Some(u), p)
+            }
+            None => (None, None),
+        };
         if !self.sessions.contains_key(id) {
             self.session_order.push_back(id.to_string());
             while self.session_order.len() > SESSION_ARCHIVE_CAP {
@@ -205,8 +277,8 @@ impl Store {
                 start_time,
                 end_time: None,
                 duration_secs: None,
-                username: None,
-                password: None,
+                username,
+                password,
                 command_count: 0,
                 payload_count: 0,
             },
@@ -214,6 +286,10 @@ impl Store {
     }
 
     pub fn summary(&self) -> Summary {
+        self.summary_at(Utc::now())
+    }
+
+    fn summary_at(&self, now: DateTime<Utc>) -> Summary {
         Summary {
             total_sessions: self.total_sessions,
             total_commands: self.total_commands,
@@ -226,22 +302,24 @@ impl Store {
             top_ips: top_n_ip(&self.ip_counts),
             top_countries: top_n(&self.country_counts),
             top_threat_ips: self.top_threat_ips(),
-            hourly_activity: self
-                .hourly_activity
-                .iter()
-                .rev()
-                .take(24)
-                .map(|(&hour, &count)| HourBucket {
-                    hour: DateTime::from_timestamp(hour * 3600, 0)
-                        .unwrap_or_default()
-                        .to_rfc3339(),
-                    count,
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect(),
+            hourly_activity: self.hourly_buckets(now, 24),
+            hourly_activity_48h: self.hourly_buckets(now, HOURLY_WINDOW_HOURS),
         }
+    }
+
+    /// Every distinct attacker source IP, sorted, minus anything that could
+    /// be the operator's own network (see `could_be_internal`) — an export
+    /// meant to be fed straight into a firewall must never contain the
+    /// loopback or LAN address a local test session came from.
+    ///
+    /// Deliberately source IPs only, never the IPs extracted from payloads:
+    /// those are whatever the dropped script happened to mention, which
+    /// routinely includes public resolvers (`8.8.8.8`) and other bystanders.
+    /// Bounded by `unique_ips`' own `COUNTER_CAP`.
+    pub fn blocklist(&self) -> Vec<IpAddr> {
+        let mut ips: Vec<IpAddr> = self.unique_ips.iter().copied().filter(|ip| !could_be_internal(ip)).collect();
+        ips.sort();
+        ips
     }
 
     /// Per-source-IP threat leaderboard: each session's `threat_score()`
@@ -277,11 +355,19 @@ impl Store {
             .collect()
     }
 
-    /// Session archive, newest-first, optionally filtered to one source IP
-    /// and/or a case-insensitive substring match against session id, IP,
-    /// username, or password. Returns the matching page plus the total
-    /// match count (for "N of M" / load-more UI).
-    pub fn sessions(&self, q: Option<&str>, ip: Option<IpAddr>, limit: usize, offset: usize) -> (Vec<SessionSummary>, usize) {
+    /// Session archive, newest-first, optionally filtered to one source IP,
+    /// to sessions with no `SESSION_END` yet (`active_only`), and/or a
+    /// case-insensitive substring match against session id, IP, username, or
+    /// password. Returns the matching page plus the total match count (for
+    /// "N of M" / load-more UI).
+    pub fn sessions(
+        &self,
+        q: Option<&str>,
+        ip: Option<IpAddr>,
+        active_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> (Vec<SessionSummary>, usize) {
         let needle = q.map(|s| s.to_lowercase());
         let matches: Vec<&SessionRecord> = self
             .session_order
@@ -289,6 +375,7 @@ impl Store {
             .rev()
             .filter_map(|id| self.sessions.get(id))
             .filter(|r| ip.map(|target| r.ip == target).unwrap_or(true))
+            .filter(|r| !active_only || r.end_time.is_none())
             .filter(|r| {
                 needle
                     .as_ref()
@@ -351,6 +438,34 @@ fn bump_capped<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u64>, key: K, cap: 
         *count += 1;
     } else if map.len() < cap {
         map.insert(key, 1);
+    }
+}
+
+/// True for any address that could belong to the operator's own network
+/// rather than an internet attacker: loopback, RFC 1918, link-local,
+/// CGNAT (`100.64.0.0/10` — also where Tailscale lives), unspecified,
+/// broadcast, and their IPv6 counterparts (including IPv4-mapped forms).
+fn could_be_internal(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || (a == 100 && (b & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return could_be_internal(&IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (first & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (first & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
     }
 }
 
@@ -427,10 +542,26 @@ pub struct Ranked {
     pub count: u64,
 }
 
+/// Per-hour counters behind `HourBucket` — see `Store::bump_hour`.
+#[derive(Default, Clone, Copy)]
+struct HourCounts {
+    total: u64,
+    sessions: u64,
+    credentials: u64,
+    commands: u64,
+    payloads: u64,
+}
+
 #[derive(Serialize)]
 pub struct HourBucket {
     pub hour: String,
+    /// Every event in the hour, of any kind (unchanged meaning from before
+    /// the per-signal fields below were added).
     pub count: u64,
+    pub sessions: u64,
+    pub credentials: u64,
+    pub commands: u64,
+    pub payloads: u64,
 }
 
 #[derive(Serialize)]
@@ -450,7 +581,12 @@ pub struct Summary {
     /// *did* something (dropped payloads, ran lots of commands) above ones
     /// who just knocked and left.
     pub top_threat_ips: Vec<Ranked>,
+    /// The last 24 clock hours, oldest first, zero-filled.
     pub hourly_activity: Vec<HourBucket>,
+    /// The last 48 clock hours, oldest first, zero-filled — twice the
+    /// longest window the UI plots, so any window can be compared with the
+    /// equally long one before it.
+    pub hourly_activity_48h: Vec<HourBucket>,
 }
 
 /// One bucketed cluster of session origins for the geo map — see
@@ -823,7 +959,7 @@ mod tests {
             duration_secs: 12.5,
         }));
 
-        let (page, total) = store.sessions(None, None, 10, 0);
+        let (page, total) = store.sessions(None, None, false, 10, 0);
         assert_eq!(total, 1);
         let s = &page[0];
         assert_eq!(s.session_id, target.0);
@@ -835,9 +971,9 @@ mod tests {
         assert_eq!(s.threat_score, 33);
 
         // Search matches on username and is case-insensitive.
-        let (found, _) = store.sessions(Some("ROOT"), None, 10, 0);
+        let (found, _) = store.sessions(Some("ROOT"), None, false, 10, 0);
         assert_eq!(found.len(), 1);
-        let (none, _) = store.sessions(Some("nope"), None, 10, 0);
+        let (none, _) = store.sessions(Some("nope"), None, false, 10, 0);
         assert!(none.is_empty());
 
         let rollup = store.ioc_rollup();
@@ -865,13 +1001,178 @@ mod tests {
                 geo: None,
             }));
         }
-        let (_, total) = store.sessions(None, None, usize::MAX, 0);
+        let (_, total) = store.sessions(None, None, false, usize::MAX, 0);
         assert_eq!(total, SESSION_ARCHIVE_CAP);
         // The very first session archived should have been evicted.
-        let (found, _) = store.sessions(Some("sess000000"), None, 10, 0);
+        let (found, _) = store.sessions(Some("sess000000"), None, false, 10, 0);
         assert!(found.is_empty());
         // A recent one should still be present.
-        let (found, _) = store.sessions(Some("sess000015"), None, 10, 0);
+        let (found, _) = store.sessions(Some("sess000015"), None, false, 10, 0);
         assert_eq!(found.len(), 1);
+    }
+
+    /// The gateway's real event order: SSH auth finishes (CREDENTIAL_HARVEST)
+    /// before the session channel opens (SESSION_START). The archive must
+    /// still attribute the credentials, and the threat score must count them.
+    #[test]
+    fn credentials_logged_before_session_start_still_reach_the_archive() {
+        let mut store = Store::default();
+        let id = SessionId::new();
+        store.ingest(TelemetryEvent::CredentialHarvest(CredentialHarvestEvent {
+            timestamp: Utc::now(),
+            session_id: id.clone(),
+            ip: ip(),
+            username: "root".into(),
+            password: Some("hunter2".into()),
+            auth_method: AuthMethod::Password,
+        }));
+        store.ingest(TelemetryEvent::SessionStart(SessionStartEvent {
+            timestamp: Utc::now(),
+            session_id: id.clone(),
+            ip: ip(),
+            port: 4444,
+            geo: None,
+        }));
+
+        let (page, _) = store.sessions(None, None, false, 10, 0);
+        assert_eq!(page[0].username.as_deref(), Some("root"));
+        assert_eq!(page[0].password.as_deref(), Some("hunter2"));
+        assert_eq!(page[0].threat_score, 5);
+        assert!(store.pending_creds.is_empty(), "claimed credentials must not linger");
+    }
+
+    #[test]
+    fn pending_credentials_for_sessions_that_never_start_are_capped() {
+        let mut store = Store::default();
+        for _ in 0..(PENDING_CREDS_CAP + 50) {
+            store.ingest(TelemetryEvent::CredentialHarvest(CredentialHarvestEvent {
+                timestamp: Utc::now(),
+                session_id: SessionId::new(),
+                ip: ip(),
+                username: "root".into(),
+                password: None,
+                auth_method: AuthMethod::Password,
+            }));
+        }
+        assert_eq!(store.pending_creds.len(), PENDING_CREDS_CAP);
+        assert_eq!(store.pending_creds_order.len(), PENDING_CREDS_CAP);
+    }
+
+    #[test]
+    fn hourly_buckets_are_dense_and_split_by_signal() {
+        use aegis_common::{PayloadCapturedEvent, PayloadFileType};
+        use chrono::Duration;
+
+        let mut store = Store::default();
+        let now = Utc::now();
+        let session = SessionId::new();
+
+        store.ingest(TelemetryEvent::SessionStart(SessionStartEvent {
+            timestamp: now,
+            session_id: session.clone(),
+            ip: ip(),
+            port: 4444,
+            geo: None,
+        }));
+        for _ in 0..2 {
+            store.ingest(TelemetryEvent::CommandRun(CommandRunEvent {
+                timestamp: now,
+                session_id: session.clone(),
+                ip: ip(),
+                command: "id".into(),
+            }));
+        }
+        store.ingest(TelemetryEvent::CredentialHarvest(CredentialHarvestEvent {
+            timestamp: now - Duration::hours(3),
+            session_id: session.clone(),
+            ip: ip(),
+            username: "root".into(),
+            password: None,
+            auth_method: AuthMethod::Password,
+        }));
+        // Outside the 24h series, inside the 48h one.
+        store.ingest(TelemetryEvent::PayloadCaptured(PayloadCapturedEvent {
+            timestamp: now - Duration::hours(30),
+            session_id: session.clone(),
+            ip: ip(),
+            source_url: None,
+            sha256: "00".into(),
+            size_bytes: 1,
+            quarantine_path: "./quarantine/00".into(),
+            file_type: PayloadFileType::Shell,
+            iocs: Default::default(),
+        }));
+
+        let summary = store.summary_at(now);
+        let day = &summary.hourly_activity;
+        let two_days = &summary.hourly_activity_48h;
+        assert_eq!(day.len(), 24, "zero-filled, not just the non-empty hours");
+        assert_eq!(two_days.len(), 48);
+
+        let current = day.last().unwrap();
+        assert_eq!((current.count, current.sessions, current.commands), (3, 1, 2));
+        assert_eq!(day[day.len() - 4].credentials, 1);
+        assert_eq!(day.iter().map(|b| b.payloads).sum::<u64>(), 0);
+        assert_eq!(two_days.iter().map(|b| b.payloads).sum::<u64>(), 1);
+        assert_eq!(two_days[two_days.len() - 31].payloads, 1);
+        // The 24h series is exactly the tail of the 48h one.
+        assert_eq!(two_days[24].hour, day[0].hour);
+    }
+
+    #[test]
+    fn active_filter_returns_only_sessions_without_an_end() {
+        use aegis_common::SessionEndEvent;
+
+        let mut store = Store::default();
+        let ended = SessionId::new();
+        let open = SessionId::new();
+        for id in [&ended, &open] {
+            store.ingest(TelemetryEvent::SessionStart(SessionStartEvent {
+                timestamp: Utc::now(),
+                session_id: id.clone(),
+                ip: ip(),
+                port: 4444,
+                geo: None,
+            }));
+        }
+        store.ingest(TelemetryEvent::SessionEnd(SessionEndEvent {
+            timestamp: Utc::now(),
+            session_id: ended.clone(),
+            ip: ip(),
+            duration_secs: 1.0,
+        }));
+
+        let (active, total) = store.sessions(None, None, true, 10, 0);
+        assert_eq!(total, 1);
+        assert_eq!(active[0].session_id, open.0);
+        assert_eq!(store.sessions(None, None, false, 10, 0).1, 2);
+    }
+
+    #[test]
+    fn blocklist_excludes_anything_that_could_be_the_operators_own_network() {
+        let mut store = Store::default();
+        let addrs = [
+            "203.0.113.5",     // attacker — kept
+            "2001:db8::1",     // attacker — kept
+            "127.0.0.1",       // loopback
+            "10.1.2.3",        // RFC 1918
+            "192.168.1.20",    // RFC 1918
+            "100.100.1.1",     // CGNAT / Tailscale
+            "169.254.0.7",     // link-local
+            "::1",             // v6 loopback
+            "fd00::1",         // v6 unique local
+            "fe80::1",         // v6 link-local
+            "::ffff:10.0.0.1", // IPv4-mapped private
+        ];
+        for a in addrs {
+            store.ingest(TelemetryEvent::CommandRun(CommandRunEvent {
+                timestamp: Utc::now(),
+                session_id: SessionId::new(),
+                ip: a.parse().unwrap(),
+                command: "id".into(),
+            }));
+        }
+        let got: Vec<String> = store.blocklist().iter().map(|ip| ip.to_string()).collect();
+        assert_eq!(got, vec!["203.0.113.5".to_string(), "2001:db8::1".to_string()]);
     }
 }

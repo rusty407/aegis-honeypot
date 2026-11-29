@@ -104,6 +104,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/geo", get(geo))
         .route("/api/iocs", get(iocs))
         .route("/api/known", get(known))
+        .route("/api/blocklist", get(blocklist))
         // `.layer` (not `.route_layer`) so every path — including a 404
         // fallback — goes through auth; nothing is reachable unauthenticated.
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
@@ -443,6 +444,8 @@ async fn session_cast(State(state): State<AppState>, Path(id): Path<String>) -> 
 struct SessionsQuery {
     q: Option<String>,
     ip: Option<std::net::IpAddr>,
+    /// `true` restricts to sessions with no `SESSION_END` yet.
+    active: Option<bool>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -457,14 +460,26 @@ struct SessionsResponse {
 
 /// Session archive (drill-down list), independent of the recent-events ring
 /// buffer — see `Store::sessions`. Supports a free-text search (`q`, matched
-/// against session id / IP / username / password) plus an exact IP filter
-/// and offset-based pagination.
+/// against session id / IP / username / password), an exact IP filter, an
+/// still-open-only filter (`active=true`) and offset-based pagination.
 async fn sessions(State(state): State<AppState>, Query(q): Query<SessionsQuery>) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(50).min(MAX_SESSIONS_LIMIT);
     let offset = q.offset.unwrap_or(0);
     let store = state.store.read().await;
-    let (sessions, total) = store.sessions(q.q.as_deref(), q.ip, limit, offset);
+    let (sessions, total) = store.sessions(q.q.as_deref(), q.ip, q.active.unwrap_or(false), limit, offset);
     Json(SessionsResponse { total, sessions })
+}
+
+/// Attacker source IPs as a plain-text firewall blocklist, one per line —
+/// see `Store::blocklist` for what is excluded and why.
+async fn blocklist(State(state): State<AppState>) -> impl IntoResponse {
+    let ips = state.store.read().await.blocklist();
+    let mut body = String::with_capacity(ips.len() * 16);
+    for ip in ips {
+        body.push_str(&ip.to_string());
+        body.push('\n');
+    }
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body)
 }
 
 /// Bucketed session-origin points for the geo map — see `Store::geo_points`.
