@@ -27,9 +27,9 @@
 
 ## 🎬 Demo
 
-https://github.com/user-attachments/assets/392aacb4-efa9-464d-b653-206380671a88
+https://github.com/user-attachments/assets/96d635b8-0d70-43f8-b17a-70938b7faca0
 
-*An attacker SSHes in, drops a payload, and gets quarantined & fingerprinted in real time — the dashboard updates live over Server-Sent Events, then replays the attacker's exact terminal session in-browser.*
+*A tour of the dashboard: threat signals, one-click IOC export and firewall blocklist, and the threat spotlight. Then a live SSH attack lands in the feed with alerts in real time, and the forensics view replays the attacker's exact terminal session in the browser. 🔊 Sound on.*
 
 ---
 
