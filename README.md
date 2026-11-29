@@ -166,7 +166,30 @@ Beyond the live feed, the dashboard also gives you:
 - **Session Archive** — a searchable, paginated history of every session ever seen (independent of the live feed's in-memory window), with duration, credentials, command/payload counts, and a threat score per session.
 - **Threat-score leaderboard** — source IPs ranked by cumulative threat score (commands run, credentials harvested, payloads dropped), not just raw event volume, to surface attackers who actually did something.
 - **All-time IOC rollup** — distinct C2 IPs, URLs, and Monero wallets extracted across every payload ever captured, not just the currently-buffered ones.
-- **Feed search + "NEW" badges** — free-text search across the live feed, plus a badge the first time a given command, username, or password is ever seen.
+- **Feed search + "NEW" badges** — one search box (press `/`) filters both the live feed and the session archive, plus a badge the first time a given command, username, or password is ever seen.
+- **Threat signals** — sessions, credentials, commands and payloads for the last 6/12/24 hours, each with an hourly sparkline and the change versus the window before it.
+- **Threat spotlight** — steps through the top-scoring attacker IPs with a per-IP rollup (sessions, commands, payloads, share of all traffic) and a threat-level gauge; one click filters the feed or replays their latest session.
+- **Active sessions & alerts** — the sidebar lists sessions that are still open; the bell collects captured payloads, fileless (`memfd_create`) execution, outbound connections and never-seen commands as they arrive.
+- **IOC export** — download every attacker IP, C2 URL and wallet as a JSON pack, or copy/download a plain one-IP-per-line firewall blocklist (`GET /api/blocklist`; loopback, private, link-local and CGNAT ranges are excluded so a local test session never ends up in it).
+- **Pause** — freeze the live feed while you read it; new events queue up and land when you resume.
+
+### Testing the dashboard locally
+
+You don't need real attackers (or root) to exercise every panel. Building the gateway needs OpenSSL headers on Debian/Ubuntu: `sudo apt install build-essential pkg-config libssl-dev`.
+
+```bash
+cargo test -p aegis-dashboard                       # unit tests: aggregation, filters, caps, blocklist, auth
+
+python3 scripts/dashboard-demo.py seed              # demo config + ~30h of synthetic attacks in /tmp/aegis-demo
+cargo run -p aegis-dashboard -- /tmp/aegis-demo/config.toml
+# open http://127.0.0.1:8080/?token=$(cat /tmp/aegis-demo/dashboard_token)
+
+python3 scripts/dashboard-demo.py live              # optional: a new simulated attacker every few seconds
+(cd /tmp/aegis-demo && cargo run --manifest-path "$OLDPWD/Cargo.toml" -p aegis-gateway -- /tmp/aegis-demo/config.toml)
+ssh -p 2222 -o UserKnownHostsFile=/dev/null root@127.0.0.1   # optional: be the attacker yourself (any password)
+```
+
+The demo uses documentation-range IPs only and binds the honeypot to loopback. `seed --reset` starts over. Note that typing `wget`/`curl` in the honeypot really fetches the URL (see `fetch_payloads`).
 
 ---
 
