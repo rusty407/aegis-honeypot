@@ -151,7 +151,7 @@ error: 4 vulnerabilities found!
 
 ### `cargo deny check`
 
-`cargo-deny` was not installed and **there is no `deny.toml` in the repo.** I installed `cargo-deny` and wrote a proposed config, but deliberately did **not** add it to the project under the read-only rule — it is staged at `/tmp/claude-1000/.../scratchpad/deny.toml` and is ready to drop in at `./deny.toml` on your approval (`yanked = "deny"`, `wildcards = "deny"`, `unknown-registry`/`unknown-git = "deny"`, `multiple-versions = "warn"`, permissive-license allowlist).
+`cargo-deny` was not installed and **there was no `deny.toml` in the repo** at the time of the audit. A policy has since been added as [`deny.toml`](deny.toml) (`yanked = "deny"`, `wildcards = "deny"`, `unknown-registry`/`unknown-git = "deny"`, `multiple-versions = "warn"`, permissive-license allowlist).
 
 Run against that config:
 
